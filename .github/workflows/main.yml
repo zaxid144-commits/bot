@@ -1,0 +1,293 @@
+import asyncio
+import logging
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = "9289313553:AAFjzk5Bt2u1TvFKsIXsuhntGLdE-4JXWZ4"
+ADMIN_ID = 6698944628               # ВСТАВЬ СЮДА СВОЙ TELEGRAM ID (числом)
+TARGET_USERNAME = "@Zaxid50" # ЗАКРЕПЛЁННЫЙ @username ТВОЕГО АККАУНТА
+WINTER_DISCOUNT = 100            # Зимняя скидка в %
+
+MIN_STARS = 100                  # Минимальная цена в звёздах
+MAX_STARS = 100000               # Максимальная цена в звёздах
+# =============================================
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+# Временное хранилище ожидающих проверки заказов: {order_id: {...}}
+pending_orders: dict[str, dict] = {}
+order_counter = 0
+
+def clean_username(username: str) -> str:
+    return username.lstrip("@").strip()
+
+def clamp_stars(value: int) -> int:
+    return max(MIN_STARS, min(MAX_STARS, int(value)))
+
+def calc_promo_stars(base_stars: int, discount: int) -> int:
+    base = clamp_stars(base_stars)
+    promo = round(base * (100 - discount) / 100)
+    return clamp_stars(promo)
+
+SERVICES = {
+    "model": {"name": "3D-моделирование объекта", "stars": 500, "time": "2–4 дня"},
+    "render": {"name": "Предметная визуализация (Рендер)", "stars": 1500, "time": "3–5 дней"},
+    "arch": {"name": "Архитектурная визуализация / Интерьер", "stars": 12000, "time": "5–12 дней"},
+    "anim": {"name": "3D-анимация / Крупный проект", "stars": 45000, "time": "от 7 дней"},
+}
+
+class OrderState(StatesGroup):
+    choosing_service = State()
+    waiting_receipt = State()      # Ждём скриншот/чек оплаты звёздами
+    waiting_admin_check = State()  # Ждём подтверждения оплаты админом
+    writing_tz = State()           # Только после подтверждения оплаты — ТЗ
+
+def get_services_keyboard():
+    buttons = []
+    for key, data in SERVICES.items():
+        base_stars = clamp_stars(data["stars"])
+        promo_stars = calc_promo_stars(base_stars, WINTER_DISCOUNT)
+        btn_text = f"{data['name']} — {promo_stars} ⭐ (вместо {base_stars} ⭐)"
+        buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"srv_{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def get_payment_keyboard():
+    uname = clean_username(TARGET_USERNAME)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⭐ Открыть аккаунт @{uname}", url=f"https://t.me/{uname}")],
+        [InlineKeyboardButton(text="❌ Отмена / Выбрать другую услугу", callback_data="cancel_order")]
+    ])
+
+def get_admin_check_keyboard(order_id: str, client_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Оплата получена", callback_data=f"pay_ok_{order_id}"),
+            InlineKeyboardButton(text="❌ Не получена / Отклонить", callback_data=f"pay_no_{order_id}")
+        ],
+        [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={client_id}")]
+    ])
+
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    uname = clean_username(TARGET_USERNAME)
+    welcome_text = (
+        f"Привет, {message.from_user.first_name}! ❄️✨\n\n"
+        f"Действует **ЗИМНЯЯ АКЦИЯ (-{WINTER_DISCOUNT}%)** на 3D-дизайн!\n"
+        f"Цены: от **{MIN_STARS} ⭐** до **{MAX_STARS} ⭐**.\n\n"
+        f"**Порядок работы:**\n"
+        f"1️⃣ Выбираешь услугу\n"
+        f"2️⃣ Отправляешь звёзды на аккаунт **@{uname}**\n"
+        f"3️⃣ Присылаешь **скриншот/чек** сюда — бот отправляет его на проверку\n"
+        f"4️⃣ После подтверждения оплаты заполняешь **ТЗ**\n\n"
+        "Выбери услугу ниже:"
+    )
+    await message.answer(welcome_text, reply_markup=get_services_keyboard(), parse_mode="Markdown")
+    await state.set_state(OrderState.choosing_service)
+
+@dp.callback_query(OrderState.choosing_service, F.data.startswith("srv_"))
+async def process_service_choice(callback: types.CallbackQuery, state: FSMContext):
+    service_key = callback.data.split("_")[1]
+    service = SERVICES[service_key]
+    base_stars = clamp_stars(service["stars"])
+    promo_stars = calc_promo_stars(base_stars, WINTER_DISCOUNT)
+    uname = clean_username(TARGET_USERNAME)
+
+    await state.update_data(
+        service_name=service["name"],
+        base_stars=base_stars,
+        promo_stars=promo_stars,
+        service_time=service["time"]
+    )
+
+    text = (
+        f"❄️ **Зимняя акция: {service['name']}**\n"
+        f"⏳ **Сроки:** {service['time']}\n"
+        f"⭐ **К отправке:** **{promo_stars} ⭐** (обычно {base_stars} ⭐, скидка -{WINTER_DISCOUNT}%)\n\n"
+        f"👉 **1.** Отправь **{promo_stars} ⭐** на аккаунт **@{uname}**.\n"
+        f"👉 **2.** Сделай скриншот/чек перевода и **отправь фото или файл чека прямо сюда**.\n"
+        f"*Без чека бот не пропустит к оформлению ТЗ.*"
+    )
+    await callback.message.edit_text(text, reply_markup=get_payment_keyboard(), parse_mode="Markdown")
+    await state.set_state(OrderState.waiting_receipt)
+    await callback.answer()
+
+@dp.callback_query(OrderState.waiting_receipt, F.data == "cancel_order")
+async def cancel_order(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(
+        "Заказ отменён. Выбери услугу заново:",
+        reply_markup=get_services_keyboard()
+    )
+    await state.set_state(OrderState.choosing_service)
+    await callback.answer()
+
+# Если клиент пытается написать текст вместо чека — не пускаем дальше
+@dp.message(OrderState.waiting_receipt, ~F.photo & ~F.document)
+async def reject_non_receipt(message: types.Message):
+    uname = clean_username(TARGET_USERNAME)
+    await message.answer(
+        f"⚠️ **Чек не прикреплён!**\n\n"
+        f"Сначала отправь **{uname}** звёзды, а затем **пришли сюда скриншот (фото) или файл чека**. Текстовое сообщение за чек не засчитывается."
+    )
+
+# Приём фото или документа-чека и отправка админу на проверку
+@dp.message(OrderState.waiting_receipt, F.photo | F.document)
+async def receive_receipt(message: types.Message, state: FSMContext, bot: Bot):
+    global order_counter
+    order_counter += 1
+    order_id = str(order_counter)
+
+    data = await state.get_data()
+    user = message.from_user
+    username = f"@{user.username}" if user.username else "не указан (@username скрыт)"
+    uname = clean_username(TARGET_USERNAME)
+
+    pending_orders[order_id] = {
+        "client_id": user.id,
+        "client_name": user.full_name,
+        "username": username,
+        "service_name": data["service_name"],
+        "base_stars": data["base_stars"],
+        "promo_stars": data["promo_stars"],
+        "service_time": data["service_time"],
+    }
+
+    caption = (
+        f"🧾 **ЧЕК НА ПРОВЕРКУ (Заявка #{order_id})**\n\n"
+        f"👤 **Клиент:** {user.full_name}\n"
+        f"🔹 **Юзернейм:** {username}\n"
+        f"🆔 **ID:** `{user.id}`\n"
+        f"🛠 **Услуга:** {data['service_name']}\n"
+        f"⭐ **Ожидаемая сумма:** **{data['promo_stars']} ⭐** (на @{uname})\n\n"
+        "Проверь поступление звёзд и нажми кнопку ниже:"
+    )
+
+    kb = get_admin_check_keyboard(order_id, user.id)
+
+    if message.photo:
+        file_id = message.photo[-1].file_id
+        await bot.send_photo(chat_id=ADMIN_ID, photo=file_id, caption=caption, reply_markup=kb, parse_mode="Markdown")
+    else:
+        file_id = message.document.file_id
+        await bot.send_document(chat_id=ADMIN_ID, document=file_id, caption=caption, reply_markup=kb, parse_mode="Markdown")
+
+    await state.update_data(order_id=order_id)
+    await state.set_state(OrderState.waiting_admin_check)
+
+    await message.answer(
+        "🔍 **Чек отправлен на проверку!**\n\n"
+        "Ожидай подтверждения поступления звёзд. Как только оплата будет проверена, бот откроет шаг заполнения ТЗ.",
+        parse_mode="Markdown"
+    )
+
+# Если клиент пишет что-то, пока чек ещё на проверке
+@dp.message(OrderState.waiting_admin_check)
+async def wait_for_admin_decision(message: types.Message):
+    await message.answer("⏳ Ваш чек сейчас проверяется. Пожалуйста, дождитесь решения по оплате.")
+
+# Админ подтверждает или отклоняет оплату по чеку
+@dp.callback_query(F.data.startswith("pay_ok_") | F.data.startswith("pay_no_"))
+async def process_admin_payment_decision(callback: types.CallbackQuery, bot: Bot):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Только администратор может проверять оплату.", show_alert=True)
+        return
+
+    is_approved = callback.data.startswith("pay_ok_")
+    order_id = callback.data.split("_")[-1]
+    order = pending_orders.get(order_id)
+
+    if not order:
+        await callback.answer("Заявка уже обработана или устарела.", show_alert=True)
+        return
+
+    client_id = order["client_id"]
+    client_state = dp.fsm.get_context(bot=bot, user_id=client_id, chat_id=client_id)
+
+    if is_approved:
+        await client_state.update_data(
+            order_id=order_id,
+            service_name=order["service_name"],
+            base_stars=order["base_stars"],
+            promo_stars=order["promo_stars"],
+            service_time=order["service_time"],
+        )
+        await client_state.set_state(OrderState.writing_tz)
+
+        await bot.send_message(
+            chat_id=client_id,
+            text=(
+                "✅ **Оплата звёздами подтверждена!**\n\n"
+                f"Услуга: **{order['service_name']}** ({order['promo_stars']} ⭐)\n"
+                "Теперь **напиши одним сообщением задачу (ТЗ)**: что нужно сделать, размеры, референсы и пожелания."
+            ),
+            parse_mode="Markdown"
+        )
+
+        new_caption = (callback.message.caption or "") + f"\n\n✅ **ПОДТВЕРЖДЕНО** (Заявка #{order_id}, ждём ТЗ от клиента)"
+        await callback.message.edit_caption(caption=new_caption, parse_mode="Markdown")
+        await callback.answer("Оплата подтверждена! Клиенту открыт ввод ТЗ.")
+    else:
+        await client_state.set_state(OrderState.waiting_receipt)
+        uname = clean_username(TARGET_USERNAME)
+
+        await bot.send_message(
+            chat_id=client_id,
+            text=(
+                "❌ **Чек не подтверждён / оплата не найдена.**\n\n"
+                f"Убедись, что ты отправил **{order['promo_stars']} ⭐** именно на **@{uname}**, и **пришли корректный скриншот/чек** сюда."
+            ),
+            parse_mode="Markdown"
+        )
+
+        new_caption = (callback.message.caption or "") + f"\n\n❌ **ОТКЛОНЕНО** (Заявка #{order_id}, клиент запрошен повторный чек)"
+        await callback.message.edit_caption(caption=new_caption, parse_mode="Markdown")
+        pending_orders.pop(order_id, None)
+        await callback.answer("Отклонено. Клиенту отправлен запрос повторного чека.")
+
+# Получение ТЗ после подтверждения оплаты и финальное уведомление админу
+@dp.message(OrderState.writing_tz)
+async def receive_tz_after_approval(message: types.Message, state: FSMContext, bot: Bot):
+    tz_text = message.text or "[Вложение / без текста]"
+    data = await state.get_data()
+    user = message.from_user
+    username = f"@{user.username}" if user.username else "не указан (@username скрыт)"
+    uname = clean_username(TARGET_USERNAME)
+    order_id = data.get("order_id", "—")
+
+    await message.answer(
+        "🎉 **ТЗ получено, заказ взят в работу!**\n\n"
+        f"Оплата подтверждена, задача передана **@{uname}**. При необходимости он напишет тебе для уточнений.",
+        parse_mode="Markdown"
+    )
+
+    final_text = (
+        f"📦❄️ **ЗАКАЗ ГОТОВ К РАБОТЕ (Заявка #{order_id})**\n\n"
+        f"👤 **Клиент:** {user.full_name}\n"
+        f"🔹 **Юзернейм:** {username}\n"
+        f"🆔 **ID:** `{user.id}`\n"
+        f"🛠 **Услуга:** {data.get('service_name')}\n"
+        f"⭐ **Сумма:** **{data.get('promo_stars')} ⭐** (оплата подтверждена на @{uname})\n"
+        f"⏳ **Сроки:** {data.get('service_time')}\n\n"
+        f"📝 **Задача (ТЗ):**\n{tz_text}"
+    )
+
+    user_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Написать клиенту", url=f"tg://user?id={user.id}")]
+    ])
+
+    await bot.send_message(chat_id=ADMIN_ID, text=final_text, reply_markup=user_kb, parse_mode="Markdown")
+    pending_orders.pop(order_id, None)
+    await state.clear()
+
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
